@@ -80,10 +80,12 @@ struct newsql_appdata_evbuffer {
     struct evbuffer *rd_buf;
     struct event *rd_hdr_ev;
     struct event *rd_payload_ev;
+    struct event *grace_ev;
 
     unsigned allow_lru : 1;
     unsigned initial : 1; /* New connection or called newsql_reset */
     unsigned local : 1;
+    unsigned ssl_handshake : 1;
 
     struct sqlwriter *writer;
     struct ssl_data *ssl_data;
@@ -138,6 +140,9 @@ static void free_newsql_appdata_evbuffer(struct newsql_appdata_evbuffer *appdata
     }
     if (appdata->rd_payload_ev) {
         event_free(appdata->rd_payload_ev);
+    }
+    if (appdata->grace_ev) {
+        event_free(appdata->grace_ev);
     }
     if (appdata->rd_buf) {
         evbuffer_free(appdata->rd_buf);
@@ -422,6 +427,10 @@ static int dispatch_client(struct newsql_appdata_evbuffer *appdata)
     if (rc == 0) {
         ATOMIC_ADD64(gbl_nnewsql, 1);
         appdata->allow_lru = 1;
+        if (appdata->grace_ev) {
+            event_free(appdata->grace_ev);
+            appdata->grace_ev = NULL;
+        }
     }
     return rc;
 }
@@ -952,15 +961,23 @@ static struct timeval ms_to_timeval(int ms)
 
 static void add_rd_event(struct newsql_appdata_evbuffer *appdata, struct event *ev)
 {
-    struct timeval *timeout = NULL;
-    struct timeval new_connection_grace;
     if (appdata->allow_lru) { /* going to wait for read; eligible for shutdown */
         add_lru_evbuffer(&appdata->clnt);
-    } else if (gbl_new_connection_grace_ms) { /* new connection */
-        new_connection_grace = ms_to_timeval(gbl_new_connection_grace_ms);
-        timeout = &new_connection_grace;
     }
-    appdata->add_rd_event_fn(appdata, ev, timeout); /* add_rd_event_plaintext */
+    appdata->add_rd_event_fn(appdata, ev, NULL); /* add_rd_event_plaintext */
+}
+
+static void new_connection_grace_expired(int fd, short what, void *arg)
+{
+    struct newsql_appdata_evbuffer *appdata = arg;
+    event_free(appdata->grace_ev);
+    appdata->grace_ev = NULL;
+    appdata->allow_lru = 1;
+    /* Only connections waiting on the client go on the lru; if busy (eg dbinfo), the next add_rd_event adds it */
+    if (appdata->ssl_handshake || event_pending(appdata->rd_hdr_ev, EV_READ, NULL) ||
+        event_pending(appdata->rd_payload_ev, EV_READ, NULL)) {
+        add_lru_evbuffer(&appdata->clnt);
+    }
 }
 
 static int enable_ssl_evbuffer(struct newsql_appdata_evbuffer *appdata)
@@ -1009,6 +1026,7 @@ static int rd_evbuffer_plaintext(struct newsql_appdata_evbuffer *appdata)
 static void newsql_accept_ssl_error(void *data)
 {
     struct newsql_appdata_evbuffer *appdata = data;
+    appdata->ssl_handshake = 0;
     write_response(&appdata->clnt, RESPONSE_ERROR, "Client certificate authentication failed", CDB2ERR_CONNECT_ERROR);
     free_newsql_appdata_evbuffer(appdata);
 }
@@ -1016,6 +1034,7 @@ static void newsql_accept_ssl_error(void *data)
 static void newsql_accept_ssl_success(void *data)
 {
     struct newsql_appdata_evbuffer *appdata = data;
+    appdata->ssl_handshake = 0;
     if (enable_ssl_evbuffer(appdata) == 0) {
         evtimer_once(appdata->base, rd_hdr, appdata);
     } else {
@@ -1046,6 +1065,7 @@ static void process_ssl_request(struct newsql_appdata_evbuffer *appdata)
     }
 
     appdata->ssl_data = ssl_data_new(appdata->fd, clnt->origin);
+    appdata->ssl_handshake = 1;
     accept_ssl_evbuffer(appdata->ssl_data, appdata->base, newsql_accept_ssl_error, newsql_accept_ssl_success, appdata);
     return;
 
@@ -1097,15 +1117,6 @@ static void process_newsql_payload(struct newsql_appdata_evbuffer *appdata, CDB2
     }
 }
 
-static void maybe_allow_lru(struct newsql_appdata_evbuffer *appdata, int fd, short what)
-{
-    if (appdata->allow_lru) return;
-    if (fd == -1) return; /* fd == -1 -> evtimer_once, not from timeout we set */
-    if (what & EV_READ) return;
-    if (!(what & EV_TIMEOUT)) return;
-    appdata->allow_lru = 1;
-}
-
 static void rd_payload(int fd, short what, void *arg)
 {
     CDB2QUERY *query = NULL;
@@ -1117,7 +1128,6 @@ static void rd_payload(int fd, short what, void *arg)
         free_newsql_appdata_evbuffer(appdata);
         return;
     }
-    maybe_allow_lru(appdata, fd, what);
     if (evbuffer_get_length(appdata->rd_buf) < appdata->hdr.length) {
         add_rd_event(appdata, appdata->rd_payload_ev);
         return;
@@ -1150,7 +1160,6 @@ static void rd_hdr(int fd, short what, void *arg)
         free_newsql_appdata_evbuffer(appdata);
         return;
     }
-    maybe_allow_lru(appdata, fd, what);
     if (evbuffer_get_length(appdata->rd_buf) < sizeof(struct newsqlheader)) {
         add_rd_event(appdata, appdata->rd_hdr_ev);
         return;
@@ -1437,6 +1446,11 @@ static void newsql_setup_clnt_evbuffer(int fd, short what, void *data)
     disable_ssl_evbuffer(appdata);
     add_sql_evbuffer(clnt);
     init_lru_evbuffer(clnt);
+    if (gbl_new_connection_grace_ms) {
+        struct timeval grace = ms_to_timeval(gbl_new_connection_grace_ms);
+        appdata->grace_ev = evtimer_new(appdata->base, new_connection_grace_expired, appdata);
+        evtimer_add(appdata->grace_ev, &grace);
+    }
     rd_hdr(-1, 0, appdata);
 }
 
