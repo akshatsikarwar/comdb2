@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+bash -n "$0" || exit 1
+
+source ${TESTSROOTDIR}/tools/runit_common.sh
+source ${TESTSROOTDIR}/tools/cluster_utils.sh
+
+[[ -z "$CLUSTER" ]] && failexit "This test requires a CLUSTER"
+nodes=($CLUSTER)
+[[ ${#nodes[@]} -lt 3 ]] && failexit "This test requires at least 3 nodes"
+
+CUT_SECS=${CUT_SECS:-60}
+TIMEOUT=/usr/bin/timeout
+FILES="datas0 index"
+
+sqlh() { local h=$1; shift; $TIMEOUT 60 $CDB2SQL_EXE $CDB2_OPTIONS --tabs $DBNAME --host $h "$@"; }
+node_log() { echo ${TESTDIR}/logs/${DBNAME}.$1.db; }
+master_seen_by() { sqlh $1 "select host from comdb2_cluster where is_master='Y'" 2>/dev/null; }
+rsh() { ssh -o StrictHostKeyChecking=no $1 "$2" </dev/null; }
+
+# Fields of t1's meta page, read from disk after a flush
+meta_field() {
+    local n=$1 f=$2 field=$3 off
+    case $field in free) off=28 ;; last_pgno) off=32 ;; esac
+    rsh $n "od -A n -t u4 -j $off -N 4 $DBDIR/t1_*.$f" | tr -d ' '
+}
+flush() { sqlh $1 "exec procedure sys.cmd.send('flush')" >/dev/null 2>&1; }
+
+show() {
+    local n f
+    echo "== $1"
+    for n in ${nodes[@]}; do
+        flush $n
+        for f in $FILES; do
+            echo "$n $f free=$(meta_field $n $f free) last_pgno=$(meta_field $n $f last_pgno)" \
+                "$(rsh $n "stat -c '%s %b %B' $DBDIR/t1_*.$f" | awk '{print "size="$1, "allocated="$2 * $3}')"
+        done
+    done
+}
+
+wait_rejoined() {
+    local n=$1 m=$2 rows=$3 i
+    for ((i = 0; i < CUT_SECS + 240; i++)); do
+        [[ "$(master_seen_by $n)" == "$m" ]] &&
+            [[ "$(sqlh $n "select count(*) from t1" 2>/dev/null)" == "$rows" ]] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+failures=()
+
+$CDB2SQL_EXE $CDB2_OPTIONS $DBNAME default "create table t1(a int unique)" || failexit "create table"
+
+old=$(get_master)
+others=()
+for n in ${nodes[@]}; do [[ $n != $old ]] && others+=($n); done
+cut=$(IFS=,; echo "${others[*]}")
+oldoff=$(stat -c %s $(node_log $old))
+
+cleanup() {
+    for n in ${nodes[@]}; do
+        sqlh $n "put tunable debug_net_drop_from ''" >/dev/null 2>&1
+        sqlh $n "put tunable reset_on_unelectable_cluster 1" >/dev/null 2>&1
+    done
+}
+trap cleanup EXIT
+
+for n in ${nodes[@]}; do
+    sqlh $n "put tunable debug_net_drop_secs $CUT_SECS" >/dev/null || failexit "set debug_net_drop_secs on $n"
+done
+sqlh $old "put tunable reset_on_unelectable_cluster 0" >/dev/null || failexit "set reset_on_unelectable_cluster"
+sqlh $old "put tunable debug_net_drop_from '$cut'" >/dev/null || failexit "cut $old"
+for n in ${others[@]}; do
+    sqlh $n "put tunable debug_net_drop_from '$old'" >/dev/null || failexit "cut $n"
+done
+sleep 3
+
+echo "isolated master $old inserts 20000 rows"
+sqlh $old "insert into t1 select value from generate_series(1, 20000)" >/dev/null 2>&1
+[[ "$(sqlh $old "select count(*) from t1")" == "20000" ]] || failexit "insert on isolated $old did not land"
+
+new=""
+for ((i = 0; i < 60; i++)); do
+    m=$(master_seen_by ${others[0]})
+    [[ -n "$m" && "$m" != "$old" ]] && new=$m && break
+    sleep 1
+done
+[[ -z "$new" ]] && failexit "${others[*]} did not elect a new master"
+echo "new master $new inserts 2000 rows"
+sqlh $new "insert into t1 select value from generate_series(1, 2000)" >/dev/null || failexit "insert on $new"
+
+echo "waiting for $old to rejoin $new"
+wait_rejoined $old $new 2000 || failexit "$old did not rejoin $new"
+tail -c +$((oldoff + 1)) $(node_log $old) | grep -q "TRUNCATING to" ||
+    failexit "$old never truncated its log; the test did not set up the divergence"
+
+# Opening a btree resets last_pgno to the file's length, so check after a restart
+echo "restarting $old"
+bounce_node $old 5 >/dev/null 2>&1
+wait_rejoined $old $new 2000 || failexit "$old did not come back after restart"
+show "after $old rejoined $new and restarted"
+
+for f in $FILES; do
+    flush $old; flush $new
+    o=$(meta_field $old $f last_pgno)
+    w=$(meta_field $new $f last_pgno)
+    [[ "$o" == "$w" ]] || failures+=("$f: $old kept last_pgno $o, master $new has $w")
+done
+
+for ((i = 0; i < 10; i++)); do
+    [[ "$(get_master)" == "$old" ]] && break
+    downgrade_master >/dev/null 2>&1
+done
+[[ "$(get_master)" == "$old" ]] || failexit "could not make $old master again"
+echo "$old is master again, inserts 2000 rows"
+sqlh $old "insert into t1 select value from generate_series(100001, 102000)" >/dev/null || failexit "insert on $old"
+sleep 5
+show "after $old extended the files"
+
+for n in ${nodes[@]}; do
+    flush $n
+    for f in $FILES; do
+        read size allocated < <(rsh $n "stat -c '%s %b %B' $DBDIR/t1_*.$f" | awk '{print $1, $2 * $3}')
+        (( allocated < size )) && failures+=("$f on $n: $size bytes but only $allocated allocated")
+    done
+done
+
+for n in ${nodes[@]}; do
+    c=$(sqlh $n "select count(*) from t1")
+    [[ "$c" == "4000" ]] || failexit "$n has $c rows, expected 4000"
+done
+
+if (( ${#failures[@]} > 0 )); then
+    printf '%s\n' "${failures[@]}"
+    failexit "pages the truncate rolled back are leaked"
+fi
+echo "Success"

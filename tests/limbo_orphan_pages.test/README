@@ -1,0 +1,19 @@
+A replicant that was master can have extended a file in log the new master
+never had. Its log truncate undoes those allocations, and recovery's limbo pass
+puts the pages on its free list stamped INIT_LSN without logging, but never
+lowers meta->last_pgno. The new master's first allocation or free in the file
+sets meta->free from the log, so those pages drop off the free list: they are
+in the file, not in the tree, not on the free list, and below last_pgno, so
+nothing hands them out again. Reopening the file keeps last_pgno at the file's
+length.
+
+If that node becomes master again with an empty free list, it extends the file
+from its own larger last_pgno. Every other node replays those allocations past
+its own end of file, leaving the same page numbers as a sparse hole. Those
+pages are leaked on every node; on the old master they also use disk.
+
+The test isolates the master while it inserts many rows into t1, lets the new
+master insert far fewer, restarts the old master after it rejoins and checks
+its last_pgno matches the master's. It then swings mastership back to the old
+master, inserts again, and checks that no node's t1 files have holes. It fails
+until the truncate stops leaking those pages.
